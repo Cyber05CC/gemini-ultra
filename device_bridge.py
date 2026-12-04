@@ -307,7 +307,8 @@ class AdbClient:
 
     def pick(self) -> str:
         self.run(["start-server"], serial="", timeout=12)
-        rows = self._wait_online_devices(3.0)
+        self._connect_open_emulators()
+        rows = self._wait_online_devices(3.5)
         if not rows:
             self._connect_open_emulators()
             rows = self._wait_online_devices(2.5)
@@ -481,9 +482,10 @@ class FridaSession:
     def _launch_frida_daemon(self, remote_bin: str):
         self.adb.root_sh("pkill -9 -f frida-server || true", timeout=6)
         time.sleep(0.25)
+        # -P disables zygote preload injection (prevents fork pthread_join deadlock in Play Store on MuMu Android 12)
         self.adb.root_sh(
-            f"nohup {remote_bin} -l 0.0.0.0:27042 </dev/null >/data/local/tmp/frida.log 2>&1 &",
-            timeout=8,
+            f"{remote_bin} -D -P -C -l 0.0.0.0:27042 >/data/local/tmp/frida.log 2>&1",
+            timeout=10,
         )
         for _ in range(28):
             if ":27042" in (self.adb.root_sh("ss -ltn | grep 27042", timeout=5) or ""):

@@ -752,8 +752,13 @@ function handle(message) {
 }
 
 function commandHandler(message) {
-  if (!billingReady) pending.push(message);
-  else handle(message);
+  if (message && message.action === "cleanup") {
+    handle(message);
+  } else if (!billingReady) {
+    pending.push(message);
+  } else {
+    handle(message);
+  }
   recv("command", commandHandler);
 }
 recv("command", commandHandler);
