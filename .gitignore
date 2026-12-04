@@ -1,0 +1,20 @@
+# Python & build artifacts
+__pycache__/
+*.py[cod]
+*.pyo
+build/
+dist/
+*.spec
+build_info.json
+
+# Built binaries & local runtime data (binaries belong in GitHub Releases)
+release/
+states/
+assets/
+*.log
+*.db
+
+# Local backup archive / workspace meta
+Google_AI_Ultra_*/
+*.zip
+.agents/
