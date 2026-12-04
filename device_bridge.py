@@ -222,7 +222,10 @@ class AdbClient:
     def _connect_open_emulators(self):
         for port in EMU_PORTS:
             if _port_open(port):
-                self.run(["connect", f"127.0.0.1:{port}"], serial="", timeout=5)
+                r = self.run(["connect", f"127.0.0.1:{port}"], serial="", timeout=5)
+                out = ((r.stdout or "") + (r.stderr or "")).lower()
+                if port >= 16384 and ("connected to" in out or "already connected" in out):
+                    return
 
     def _is_responsive(self, serial: str) -> bool:
         r = self.run(["shell", "echo", "__ok__"], serial=serial, timeout=5)
@@ -239,6 +242,19 @@ class AdbClient:
             return ser
         return serial
 
+    @staticmethod
+    def _serial_rank(serial: str) -> int:
+        # MuMu Player 12 primary ports (16384+) stay stable; emulator-5554 flaps offline during reconnects.
+        if serial.startswith("127.0.0.1:16"):
+            return 4
+        if serial.startswith("127.0.0.1:7555"):
+            return 3
+        if serial.startswith("127.0.0.1:"):
+            return 2
+        if serial.startswith("emulator-"):
+            return 1
+        return 2
+
     def _dedupe(self, serials: list[str]) -> list[str]:
         best: dict[str, str] = {}
         order: list[str] = []
@@ -253,12 +269,7 @@ class AdbClient:
                 order.append(key)
                 continue
             cur = best[key]
-            prefer = (
-                (s.startswith("emulator-") and not cur.startswith("emulator-"))
-                or (cur.startswith("127.0.0.1:") and not s.startswith("127.0.0.1:"))
-                or (cur == "127.0.0.1:7555" and s.startswith("127.0.0.1:16"))
-            )
-            if prefer:
+            if self._serial_rank(s) > self._serial_rank(cur):
                 dropped.append(cur)
                 best[key] = s
             else:
@@ -465,6 +476,20 @@ class FridaSession:
         self._last_purchase_cb: dict | None = None
         self._purchase_cb_ev = threading.Event()
         self._cached_offers: list[dict] = []
+        self._remote_bin: str = ""
+
+    def _launch_frida_daemon(self, remote_bin: str):
+        self.adb.root_sh("pkill -9 -f frida-server || true", timeout=6)
+        time.sleep(0.25)
+        self.adb.root_sh(
+            f"nohup {remote_bin} -l 0.0.0.0:27042 </dev/null >/data/local/tmp/frida.log 2>&1 &",
+            timeout=8,
+        )
+        for _ in range(28):
+            if ":27042" in (self.adb.root_sh("ss -ltn | grep 27042", timeout=5) or ""):
+                return
+            time.sleep(0.25)
+        raise StateError("frida-server failed to start on port 27042.")
 
     def ensure_environment(self, dev_info: dict):
         import frida
@@ -501,6 +526,7 @@ class FridaSession:
         abi = dev_info.get("abi") or "x86_64"
         abi_tag = abi_map.get(abi, "android-x86_64")
         remote_bin = f"/data/local/tmp/frida-server-{self.frida_ver}"
+        self._remote_bin = remote_bin
 
         # Reuse already running matching frida-server if listening on 27042
         bin_name = f"frida-server-{self.frida_ver}"
@@ -509,8 +535,6 @@ class FridaSession:
         if running_pid and listening:
             return
 
-        # Stop any mismatched frida process
-        self.adb.root_sh("pkill -9 -f frida-server || true", timeout=6)
         exists = self.adb.shell("ls", remote_bin, timeout=5)
         if "No such" in exists or bin_name not in exists:
             local_bin = _download_frida_server(self.frida_ver, abi_tag)
@@ -520,22 +544,7 @@ class FridaSession:
                 raise StateError(f"Failed pushing frida-server: {(r.stderr or r.stdout or '').strip()}")
             self.adb.root_sh(f"chmod 755 {remote_bin}", timeout=6)
 
-        shell_cmd = f"{remote_bin} -l 0.0.0.0:27042"
-        if not self.adb.direct_root:
-            shell_cmd = f"su -c '{shell_cmd}'"
-        cmd = [self.adb.exe, "-s", self.adb.serial, "shell", shell_cmd]
-        popen_kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-        if sys.platform == "win32":
-            popen_kwargs["creationflags"] = 0x08000000
-        self.frida_proc = subprocess.Popen(cmd, **popen_kwargs)
-
-        for _ in range(28):
-            if ":27042" in (self.adb.root_sh("ss -ltn | grep 27042", timeout=5) or ""):
-                return
-            if self.frida_proc.poll() is not None:
-                break
-            time.sleep(0.25)
-        raise StateError("frida-server failed to start on port 27042.")
+        self._launch_frida_daemon(remote_bin)
 
     def _get_java_bridge_prefix(self) -> str:
         try:
@@ -600,10 +609,23 @@ class FridaSession:
         import frida
         self.detach_script()
 
-        # Ensure Play Store is awake
-        if not self.adb.shell("pidof", PKG_PLAY, timeout=5):
-            self.adb.shell("monkey", "-p", PKG_PLAY, "-c", "android.intent.category.LAUNCHER", "1", timeout=10)
-            time.sleep(1.0)
+        # Ensure Play Store is awake before Google One binds InAppBillingService
+        if not (self.adb.shell("pidof", PKG_PLAY, timeout=5) or "").strip():
+            self.adb.shell("monkey", "-p", PKG_PLAY, "-c", "android.intent.category.LAUNCHER", "1", timeout=8)
+            for _ in range(16):
+                time.sleep(0.25)
+                if (self.adb.shell("pidof", PKG_PLAY, timeout=4) or "").strip():
+                    time.sleep(0.8)
+                    break
+            else:
+                self.adb.shell("am", "force-stop", PKG_PLAY, timeout=6)
+                time.sleep(0.3)
+                self.adb.shell("am", "start", "-n", f"{PKG_PLAY}/.AssetBrowserActivity", timeout=8)
+                for _ in range(16):
+                    time.sleep(0.25)
+                    if (self.adb.shell("pidof", PKG_PLAY, timeout=4) or "").strip():
+                        time.sleep(0.8)
+                        break
 
         self.adb.shell("input", "keyevent", "224", timeout=5)
         self.adb.shell("wm", "dismiss-keyguard", timeout=5)
@@ -634,25 +656,36 @@ class FridaSession:
 
         self.g1_pid = int(pid_str[0])
 
-        port = _pick_free_port(27042)
-        self._clear_forward()
-        r = self.adb.run(["forward", f"tcp:{port}", "tcp:27042"], timeout=8)
-        if r.returncode != 0:
-            raise StateError(f"adb forward tcp:{port}->27042 failed")
-        self.forwarded_port = port
+        for frida_try in range(2):
+            port = _pick_free_port(27042)
+            self._clear_forward()
+            r = self.adb.run(["forward", f"tcp:{port}", "tcp:27042"], timeout=8)
+            if r.returncode != 0:
+                raise StateError(f"adb forward tcp:{port}->27042 failed")
+            self.forwarded_port = port
 
-        remote = frida.get_device_manager().add_remote_device(f"127.0.0.1:{port}")
-        self.session = remote.attach(self.g1_pid)
-
-        with self._lock:
-            self._payloads.clear()
-            self._events.clear()
-        js_src = self._get_java_bridge_prefix() + FRIDA_JS
-        self.script = self.session.create_script(js_src)
-        self.script.on("message", self._on_message)
-        self.script.load()
-        self._wait_event("ready", timeout=30.0)
-        return self.g1_pid
+            try:
+                remote = frida.get_device_manager().add_remote_device(f"127.0.0.1:{port}")
+                self.session = remote.attach(self.g1_pid)
+                with self._lock:
+                    self._payloads.clear()
+                    self._events.clear()
+                js_src = self._get_java_bridge_prefix() + FRIDA_JS
+                self.script = self.session.create_script(js_src)
+                self.script.on("message", self._on_message)
+                self.script.load()
+                self._wait_event("ready", timeout=18.0)
+                return self.g1_pid
+            except Exception as exc:
+                self.detach_script()
+                msg = str(exc).lower()
+                if frida_try == 0 and self._remote_bin and (
+                    "connection closed" in msg or "unable to connect" in msg or "timed out" in msg or "transport" in msg
+                ):
+                    info("Frida transport dropped; restarting frida-server cleanly...")
+                    self._launch_frida_daemon(self._remote_bin)
+                    continue
+                raise
 
     def is_alive(self) -> bool:
         if not self.script:
@@ -788,6 +821,13 @@ class FridaSession:
 
     def detach_script(self):
         if self.script:
+            try:
+                with self._lock:
+                    self._events.setdefault("cleaned", threading.Event()).clear()
+                self.script.post({"type": "command", "action": "cleanup"})
+                self._events["cleaned"].wait(timeout=0.6)
+            except Exception:
+                pass
             try:
                 self.script.unload()
             except Exception:

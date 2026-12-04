@@ -493,6 +493,7 @@ def auto_stages_from(current_stage: str) -> list[str]:
 
 FRIDA_JS = r'''// Plan A: Billing 9.1.0 Item-level replacement (manual Play checkout confirmation)
 var dexLoader = null, ctxRef = null, clientRef = null;
+var stateListenerRef = null, purchaseListenerRef = null;
 var pdMap = {}, replacementParamsClass = null, billingReady = false, pending = [];
 var KEEP_EXISTING = 6;
 var seqId = 1;
@@ -739,6 +740,11 @@ function handle(message) {
       else if (message.action === "acknowledge") acknowledgeToken(message.token);
       else if (message.action === "launch") launch(message);
       else if (message.action === "ping") S({ev: "pong", ready: billingReady});
+      else if (message.action === "cleanup") {
+        billingReady = false;
+        if (clientRef) { try { clientRef.endConnection(); } catch (_ec) {} }
+        S({ev: "cleaned"});
+      }
     } catch (e) {
       S({ev: "error", where: String(message.action || "command"), message: String(e)});
     }
@@ -775,7 +781,8 @@ function boot() {
           }
         }
       });
-      var builder = BillingClient.newBuilder(ctxRef).setListener(listener.$new());
+      purchaseListenerRef = listener.$new();
+      var builder = BillingClient.newBuilder(ctxRef).setListener(purchaseListenerRef);
       try {
         var Pending = Java.use("com.android.billingclient.api.PendingPurchasesParams");
         builder.enablePendingPurchases(Pending.newBuilder().enableOneTimeProducts().build());
@@ -815,7 +822,8 @@ function boot() {
           }
         }
       });
-      clientRef.startConnection(stateListener.$new());
+      stateListenerRef = stateListener.$new();
+      clientRef.startConnection(stateListenerRef);
     } catch (e) {
       S({ev: "error", where: "boot", message: String(e)});
     }
