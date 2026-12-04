@@ -40,6 +40,47 @@ class UpdaterTests(unittest.TestCase):
         # Invalid/short sha rejected safely
         self.assertFalse(updater.needs_update(local, {"commit": "e" * 40, "sha256": "bad"}, current_exe_sha="c" * 64))
 
+        # Newer local build never downgrades to an older remote build
+        newer_local = {
+            "version": "1.0.2026.12.04-1348-4274704",
+            "commit": "4" * 40,
+            "built_at": "2026-12-04T13:48:14Z",
+        }
+        older_remote = {
+            "version": "1.0.2026.12.04-1337-870a40a",
+            "commit": "8" * 40,
+            "built_at": "2026-12-04T13:37:06Z",
+            "sha256": "f" * 64,
+        }
+        self.assertFalse(updater.needs_update(newer_local, older_remote, current_exe_sha="c" * 64))
+        newer_remote = {
+            "version": "1.0.2026.12.04-1355-9999999",
+            "commit": "9" * 40,
+            "built_at": "2026-12-04T13:55:00Z",
+            "sha256": "f" * 64,
+        }
+        self.assertTrue(updater.needs_update(newer_local, newer_remote, current_exe_sha="c" * 64))
+
+    def test_download_new_exe_resumes_truncated_stream(self):
+        payload = b"MZ" + (b"\xAB" * (11 * 1024 * 1024))
+        sha = hashlib.sha256(payload).hexdigest()
+        split = 6 * 1024 * 1024
+
+        class _PartialResp(_FakeResponse):
+            def __init__(self, chunk: bytes, status: int):
+                super().__init__(chunk)
+                self.status = status
+
+        responses = [
+            _PartialResp(payload[:split], 200),
+            _PartialResp(payload[split:], 206),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "Gemini.exe.new"
+            with patch("urllib.request.urlopen", side_effect=responses):
+                self.assertTrue(updater._download_new_exe(dst, len(payload), sha, cache_key="test"))
+                self.assertEqual(dst.read_bytes(), payload)
+
     def test_clean_env_removes_pyinstaller_vars_and_sets_guard(self):
         with patch.dict(os.environ, {
             "_PYI_APPLICATION_HOME_DIR": "C:\\Temp\\_MEI123",

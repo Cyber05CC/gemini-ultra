@@ -12,8 +12,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Obfuscated GitHub Release asset endpoints for Cyber05CC/gemini-ultra (tag: latest)
@@ -28,6 +30,40 @@ _BINARY_B64 = (
 
 _LOOP_GUARD_ENV = "GEMINI_JUST_UPDATED"
 _USER_AGENT = "GeminiUltra-Updater/1.0"
+_LAST_UPDATE_ERROR = ""
+
+
+def _with_cache_bust(url: str, token: str = "") -> str:
+    sep = "&" if "?" in url else "?"
+    tag = token.strip() or str(int(time.time()))
+    return f"{url}{sep}t={tag}"
+
+
+def _parse_build_epoch(info: dict) -> float | None:
+    if not isinstance(info, dict):
+        return None
+    built_at = (info.get("built_at") or "").strip()
+    if built_at:
+        try:
+            iso = built_at[:-1] + "+00:00" if built_at.endswith("Z") else built_at
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            pass
+    ver = (info.get("version") or "").strip()
+    parts = ver.split("-")
+    if len(parts) >= 2 and len(parts[1]) == 4 and parts[1].isdigit():
+        date_segs = parts[0].split(".")
+        if len(date_segs) >= 4:
+            try:
+                y, m, d = int(date_segs[-3]), int(date_segs[-2]), int(date_segs[-1])
+                hh, mm = int(parts[1][:2]), int(parts[1][2:])
+                return datetime(y, m, d, hh, mm, tzinfo=timezone.utc).timestamp()
+            except ValueError:
+                pass
+    return None
 
 
 def _u(b64_str: str) -> str:
@@ -87,8 +123,16 @@ def _sha256_file(path: Path) -> str:
 
 
 def fetch_remote_manifest(timeout: float = 6.0) -> dict | None:
-    url = (os.environ.get("GEMINI_UPDATE_MANIFEST_URL") or "").strip() or _u(_MANIFEST_B64)
-    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT, "Cache-Control": "no-cache"})
+    custom = (os.environ.get("GEMINI_UPDATE_MANIFEST_URL") or "").strip()
+    url = custom or _with_cache_bust(_u(_MANIFEST_B64))
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": _USER_AGENT,
+            "Cache-Control": "no-cache, no-store",
+            "Pragma": "no-cache",
+        },
+    )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
@@ -112,6 +156,15 @@ def needs_update(local_info: dict, remote_manifest: dict, current_exe_sha: str =
 
     l_commit = (local_info.get("commit") or "").strip().lower()
     l_ver = (local_info.get("version") or "").strip()
+    if r_commit and l_commit and r_commit == l_commit:
+        return False
+
+    # Never downgrade a newer local build when GitHub release/CDN still serves an older commit.
+    r_ts = _parse_build_epoch(remote_manifest)
+    l_ts = _parse_build_epoch(local_info)
+    if r_ts is not None and l_ts is not None and r_ts <= l_ts:
+        return False
+
     if r_commit and l_commit:
         return r_commit != l_commit
     if r_ver and l_ver and l_ver != "dev":
@@ -119,43 +172,77 @@ def needs_update(local_info: dict, remote_manifest: dict, current_exe_sha: str =
     return bool(current_exe_sha and current_exe_sha.lower() != r_sha)
 
 
-def _download_new_exe(target_new: Path, expected_size: int, expected_sha256: str, progress_cb=None) -> bool:
-    url = (os.environ.get("GEMINI_UPDATE_BINARY_URL") or "").strip() or _u(_BINARY_B64)
+def _download_new_exe(
+    target_new: Path,
+    expected_size: int,
+    expected_sha256: str,
+    progress_cb=None,
+    cache_key: str = "",
+) -> bool:
+    global _LAST_UPDATE_ERROR
+    _LAST_UPDATE_ERROR = ""
+    custom = (os.environ.get("GEMINI_UPDATE_BINARY_URL") or "").strip()
+    url = custom or _with_cache_bust(_u(_BINARY_B64), cache_key)
     part = target_new.with_name(target_new.name + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+    expected_len = int(expected_size or 0)
     try:
-        with urllib.request.urlopen(req, timeout=180) as resp:
-            cl = resp.headers.get("Content-Length")
-            total = int(cl) if cl and cl.isdigit() else int(expected_size or 0)
-            written = 0
-            with part.open("wb") as out:
-                while True:
-                    chunk = resp.read(256 * 1024)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-                    written += len(chunk)
-                    if progress_cb:
-                        try:
-                            progress_cb(written, total)
-                        except Exception:
-                            pass
+        written = 0
+        total = expected_len
+        for attempt in range(3):
+            headers = {
+                "User-Agent": _USER_AGENT,
+                "Cache-Control": "no-cache, no-store",
+                "Pragma": "no-cache",
+            }
+            resuming = written > 0
+            if resuming:
+                headers["Range"] = f"bytes={written}-"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                status = getattr(resp, "status", 200)
+                if not resuming or status != 206:
+                    written = 0
+                    mode = "wb"
+                    cl = resp.headers.get("Content-Length")
+                    total = expected_len or (int(cl) if cl and cl.isdigit() else 0)
+                else:
+                    mode = "ab"
+                with part.open(mode) as out:
+                    while True:
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        written += len(chunk)
+                        if progress_cb:
+                            try:
+                                progress_cb(written, total)
+                            except Exception:
+                                pass
+            if not expected_len or written >= expected_len:
+                break
         if written < 10 * 1024 * 1024:
+            _LAST_UPDATE_ERROR = f"file too small ({written} bytes)"
             part.unlink(missing_ok=True)
             return False
-        if expected_size and written != int(expected_size):
+        if expected_len and written != expected_len:
+            _LAST_UPDATE_ERROR = f"size mismatch ({written}/{expected_len})"
             part.unlink(missing_ok=True)
             return False
         with part.open("rb") as f:
             if f.read(2) != b"MZ":
+                _LAST_UPDATE_ERROR = "invalid PE header"
                 part.unlink(missing_ok=True)
                 return False
-        if _sha256_file(part).lower() != expected_sha256.lower():
+        actual_sha = _sha256_file(part).lower()
+        if actual_sha != expected_sha256.lower():
+            _LAST_UPDATE_ERROR = f"sha256 mismatch ({actual_sha[:8]}!={expected_sha256[:8].lower()})"
             part.unlink(missing_ok=True)
             return False
         os.replace(part, target_new)
         return True
-    except Exception:
+    except Exception as exc:
+        _LAST_UPDATE_ERROR = str(exc) or type(exc).__name__
         try:
             part.unlink(missing_ok=True)
         except OSError:
@@ -232,10 +319,12 @@ def check_and_apply_update(log_cb=None, progress_cb=None, force: bool = False) -
         expected_size=int(remote.get("size") or 0),
         expected_sha256=str(remote.get("sha256") or ""),
         progress_cb=progress_cb,
+        cache_key=str(remote.get("short_commit") or remote.get("commit") or ""),
     )
     if not ok:
         if log_cb:
-            log_cb("warn", "Update verification failed; continuing with current build.")
+            detail = f" ({_LAST_UPDATE_ERROR})" if _LAST_UPDATE_ERROR else ""
+            log_cb("warn", f"Update verification failed{detail}; continuing with current build.")
         return False
 
     clean_env = _clean_env_for_relaunch()
