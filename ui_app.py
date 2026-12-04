@@ -45,6 +45,8 @@ from plan_a_core import (
     DEFAULT_ALIAS,
     DEFAULT_BASE_SKU,
     GMAIL_SKU,
+    STAGE_ADD_BASE,
+    STAGE_ADD_GMAIL,
     STAGE_ADD_ULTRA,
     STAGE_INITIAL,
     STAGE_INSPECT,
@@ -247,6 +249,14 @@ class BackendWorker(QObject):
             offers = self.sess._cached_offers
         purchases = self.sess.read_purchases()
         sync_res = self.store.sync_from_live(purchases, offers, preferred_base=self.base_sku)
+        live = sync_res["live"]
+        if live["stage"] in (STAGE_INITIAL, STAGE_ADD_ULTRA, "base-only", "complete"):
+            self.base_sku = live["base_sku"]
+        if live["stage"] not in ("clean", "complete", "other") and not live.get("auto_renewing", True):
+            self._log(
+                "warn",
+                "Subscription is cancelled (auto-renew OFF). Open Play Subscriptions -> Resubscribe, then click Refresh.",
+            )
         self._emit_snapshot(offers, sync_res)
         return sync_res
 
@@ -268,13 +278,25 @@ class BackendWorker(QObject):
             elif action == "set_base":
                 new_base = payload.get("base_sku") or DEFAULT_BASE_SKU
                 if new_base in BASE_SKU_CHOICES:
-                    self.base_sku = new_base
-                    self._log("ok", f"Base storage plan switched -> {new_base} ({base_label(new_base)})")
                     if self.connected:
                         self.sig_busy.emit(True, "Syncing state...")
-                        self._refresh_sync(requery_offers=False)
-                        self.sig_busy.emit(False, "Ready")
+                        sync_res = self._refresh_sync(requery_offers=False)
+                        live_stage = (sync_res or {}).get("live", {}).get("stage", "clean")
+                        if live_stage in (STAGE_INITIAL, STAGE_ADD_ULTRA, "base-only", "complete"):
+                            locked_sku = sync_res["live"]["base_sku"]
+                            self.base_sku = locked_sku
+                            self._emit_snapshot(self.sess._cached_offers or [], sync_res)
+                            self._log("warn", f"Base plan locked to active subscription ({locked_sku}).")
+                            self.sig_busy.emit(False, "Ready")
+                            self.sig_toast.emit(False, f"Base plan locked to active {base_label(locked_sku)}")
+                        else:
+                            self.base_sku = new_base
+                            self._log("ok", f"Base storage plan switched -> {new_base} ({base_label(new_base)})")
+                            self._refresh_sync(requery_offers=False)
+                            self.sig_busy.emit(False, "Ready")
                     else:
+                        self.base_sku = new_base
+                        self._log("ok", f"Base storage plan switched -> {new_base} ({base_label(new_base)})")
                         self.sig_snapshot.emit({"connected": False, "base_sku": self.base_sku, "alias": self.alias})
             elif action == "set_alias":
                 new_a = sanitize_alias(payload.get("alias") or DEFAULT_ALIAS)
@@ -365,6 +387,8 @@ class BackendWorker(QObject):
         self.dev_info = get_device_info(self.adb)
         accts = self.dev_info.get("accounts") or []
         self._log("ok", f"Google Account: {', '.join(accts) if accts else 'None detected'}")
+        if len(accts) > 1:
+            self._log("warn", "Multiple Google accounts on emulator — verify Play Store and Google One use the same account.")
         if self.alias == DEFAULT_ALIAS and accts:
             self.alias = sanitize_alias(accts[0])
         self.store = StateStore(self.states_dir / f"{self.alias}.json")
@@ -401,10 +425,14 @@ class BackendWorker(QObject):
 
         self.sig_busy.emit(True, f"Preparing {stage}...")
         sync_res = self._refresh_sync(requery_offers=False)
+        live = sync_res["live"]
         state = sync_res["state"]
-        active_base = self.base_sku or resolve_base_sku(state)
+        if live["stage"] in (STAGE_INITIAL, STAGE_ADD_ULTRA, "base-only", "complete"):
+            active_base = live["base_sku"]
+        else:
+            active_base = self.base_sku or resolve_base_sku(state)
 
-        validate_stage_state(stage, state, active_base)
+        validate_stage_state(stage, state, active_base, auto_renewing=live.get("auto_renewing", True))
         needed = products_for_query(stage, active_base)
         offers = self.sess.query_offers(needed)
         message = build_launch_message(stage, offers, state, active_base)
@@ -418,11 +446,20 @@ class BackendWorker(QObject):
         self._force_check.clear()
 
         self._log("info", f"Launching Play checkout for '{stage}' ({active_base})...")
-        self.sess.launch(message)
+        try:
+            self.sess.launch(message)
+        except Exception:
+            self._log(
+                "warn",
+                "If Play showed 'Unable to change subscription plan': check internet/VPN (no 'Couldn\\'t load this page'), match Play & Google One Gmail, Resubscribe if cancelled, then click Restart Google One.",
+            )
+            raise
 
         lbl = base_label(active_base)
         hints = {
             STAGE_INITIAL: f"Step 1/3 — Check {lbl} + Gmail price due today, then tap Subscribe in Play.",
+            STAGE_ADD_GMAIL: f"Recovery 1B — Keeping {lbl}, adding Gmail Add On. Check price and tap Subscribe.",
+            STAGE_ADD_BASE: f"Recovery 1B — Keeping Gmail Add On, adding {lbl}. Check price and tap Subscribe.",
             STAGE_ADD_ULTRA: f"Step 2/3 — Check 'removing Gmail Professional Add On' & 0.00 due today, then tap Subscribe.",
             STAGE_STRIP_BASE: f"Step 3/3 — Check 'removing {lbl}' & 0.00 due today (Ultra only), then tap Subscribe.",
         }
@@ -496,7 +533,13 @@ class BackendWorker(QObject):
             self.sig_toast.emit(True, "AI Ultra is already active on this account!")
             return
         if live["stage"] == "other":
-            raise StateError(f"Account already has a different subscription: {live['products']}")
+            raise StateError(
+                f"Account has a non-Plan-A Google One subscription ({live['products']}). Cancel or finish it in Play Subscriptions."
+            )
+        if live["stage"] != "clean" and not live.get("auto_renewing", True):
+            raise StateError(
+                "Subscription is cancelled (auto-renew OFF). Open Play Subscriptions -> Resubscribe, click Refresh, then resume."
+            )
 
         stages = auto_stages_from(live["stage"])
         self._log("info", f"Starting Fast 3-Step Auto from '{live['stage']}' -> {stages}")
@@ -522,6 +565,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(500, 560)
         self.resize(1060, 760)
         self._layout_mode: str | None = None
+        self._step1_stage: str = STAGE_INITIAL
 
         self.worker = BackendWorker(get_ui_states_dir())
         self.worker.sig_log.connect(self._on_log)
@@ -804,14 +848,16 @@ class MainWindow(QMainWindow):
         self.btn_s1 = QPushButton("Step 1: Base + Gmail")
         self.btn_s2 = QPushButton("Step 2: Add Ultra")
         self.btn_s3 = QPushButton("Step 3: Ultra Only")
-        for btn, stg in ((self.btn_s1, STAGE_INITIAL), (self.btn_s2, STAGE_ADD_ULTRA), (self.btn_s3, STAGE_STRIP_BASE)):
+        self.btn_s1.clicked.connect(lambda: self.worker.enqueue("run_stage", {"stage": self._step1_stage}))
+        self.btn_s2.clicked.connect(lambda: self.worker.enqueue("run_stage", {"stage": STAGE_ADD_ULTRA}))
+        self.btn_s3.clicked.connect(lambda: self.worker.enqueue("run_stage", {"stage": STAGE_STRIP_BASE}))
+        for btn in (self.btn_s1, self.btn_s2, self.btn_s3):
             btn.setObjectName("GhostBtn")
             btn.setFont(self._font(9, QFont.Weight.DemiBold))
             btn.setFixedHeight(34)
             btn.setMinimumWidth(0)
             btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _c=False, s=stg: self.worker.enqueue("run_stage", {"stage": s}))
             steps_row.addWidget(btn, 1)
         ca_lay.addLayout(steps_row)
 
@@ -1122,7 +1168,67 @@ class MainWindow(QMainWindow):
             self.watch_bar.show()
         else:
             self.watch_bar.hide()
+            if self.last_snapshot:
+                self._apply_stage_guidance(self.last_snapshot)
         self._sync_button_states()
+
+    def _apply_stage_guidance(self, snap: dict):
+        if not snap.get("connected"):
+            self.lbl_guide.setText(
+                "1. Start MuMu Player (Root + ADB) and click Refresh.\n"
+                "2. Click 'Start 3-Step Auto Flow' (resumes automatically from any paid step).\n"
+                "3. Verify 30 TB Ultra in Google One & cancel auto-renew in Play."
+            )
+            return
+        live = snap.get("live") or {}
+        st = live.get("stage", "clean")
+        auto_renew = live.get("auto_renewing", True)
+        base_sku = snap.get("base_sku") or DEFAULT_BASE_SKU
+        if st not in ("clean", "complete", "other") and not auto_renew:
+            self.lbl_guide.setText(
+                "RECOVERY REQUIRED — SUBSCRIPTION CANCELLED:\n"
+                "1. Click 'Open Play Subscriptions' below and tap 'Resubscribe'.\n"
+                "2. Click 'Refresh' (top-right).\n"
+                "3. Click 'Resume -> Finish AI Ultra' to complete remaining steps."
+            )
+            return
+        guides = {
+            "clean": (
+                "1. Choose Base SKU (default 30GB) and click 'Start 3-Step Auto Flow'.\n"
+                "2. Approve Step 1 (Base + Gmail), Step 2 (0.00 Ultra), Step 3 (0.00 Ultra Only).\n"
+                "3. Verify 30 TB Ultra in Google One & cancel auto-renew in Play."
+            ),
+            "base-only": (
+                f"RECOVERY DETECTED ({base_label(base_sku)} active without Gmail Add On):\n"
+                "1. Click 'Recover -> Finish AI Ultra' (attaches Gmail Add On cleanly).\n"
+                "2. Approve Add Gmail -> Add Ultra -> Ultra Only in Play."
+            ),
+            "gmail-only": (
+                "RECOVERY DETECTED (Gmail Add On active without Base Plan):\n"
+                f"1. Click 'Recover -> Finish AI Ultra' (attaches {base_label(base_sku)}).\n"
+                "2. Approve Add Base -> Add Ultra -> Ultra Only in Play."
+            ),
+            STAGE_INITIAL: (
+                "STEP 1 COMPLETE — READY FOR STEP 2:\n"
+                "1. Ensure Google One Home loads cleanly (no 'Couldn't load this page').\n"
+                "2. Click 'Resume Step 2 -> Step 3' (or 'Step 2: Add Ultra')."
+            ),
+            STAGE_ADD_ULTRA: (
+                "STEP 2 COMPLETE — ONE STEP LEFT:\n"
+                "1. Click 'Finish Step 3: Ultra Only' to drop the temporary Base plan (0.00 today).\n"
+                "2. Verify 30 TB Ultra & cancel auto-renew via 'Open Play Subscriptions'."
+            ),
+            "complete": (
+                "AI ULTRA (30 TB) IS ACTIVE!\n"
+                "1. Confirm 30 TB inside Google One ('Restart Google One' if needed).\n"
+                "2. Click 'Open Play Subscriptions' to cancel auto-renew."
+            ),
+            "other": (
+                f"UNSUPPORTED ACTIVE PLAN ({', '.join(live.get('products') or [])}):\n"
+                "Open Play Subscriptions to inspect/cancel incompatible storage tier before retrying."
+            ),
+        }
+        self.lbl_guide.setText(guides.get(st, guides["clean"]))
 
     def _on_toast(self, ok_flag: bool, msg: str):
         prefix = "OK" if ok_flag else "Notice"
@@ -1137,10 +1243,34 @@ class MainWindow(QMainWindow):
 
     def _sync_button_states(self):
         lock = self.busy or self.watching
-        for w in (self.btn_auto, self.btn_s1, self.btn_s2, self.btn_s3, self.btn_refresh, self.btn_reattach, self.btn_alias):
+        for w in (self.btn_refresh, self.btn_reattach, self.btn_alias):
             w.setEnabled(not lock)
+
+        connected = bool(self.last_snapshot.get("connected"))
+        live = self.last_snapshot.get("live") or {}
+        st = live.get("stage", "clean") if connected else "offline"
+        auto_renew = live.get("auto_renewing", True) if connected else True
+
+        base_locked = lock or (connected and st in (STAGE_INITIAL, STAGE_ADD_ULTRA, "base-only", "complete"))
         for b in self.base_buttons.values():
-            b.setEnabled(not lock)
+            b.setEnabled(not base_locked)
+
+        if lock or not connected:
+            for w in (self.btn_auto, self.btn_s1, self.btn_s2, self.btn_s3):
+                w.setEnabled(False)
+            return
+
+        if st not in ("clean", "complete", "other") and not auto_renew:
+            self.btn_auto.setEnabled(False)
+            self.btn_s1.setEnabled(False)
+            self.btn_s2.setEnabled(False)
+            self.btn_s3.setEnabled(False)
+            return
+
+        self.btn_s1.setEnabled(st in ("clean", "base-only", "gmail-only"))
+        self.btn_s2.setEnabled(st == STAGE_INITIAL)
+        self.btn_s3.setEnabled(st == STAGE_ADD_ULTRA)
+        self.btn_auto.setEnabled(st in ("clean", "base-only", "gmail-only", STAGE_INITIAL, STAGE_ADD_ULTRA))
 
     def _on_snapshot(self, snap: dict):
         self.last_snapshot = snap
@@ -1158,6 +1288,11 @@ class MainWindow(QMainWindow):
             self.pill_stage.setText("OFFLINE")
             self.lbl_acct.setText("Emulator offline — start MuMu & click Refresh")
             self.lbl_device.setText("Device: Not connected")
+            self._step1_stage = STAGE_INITIAL
+            self.btn_s1.setText("Step 1: Base + Gmail")
+            self.btn_auto.setText("Start 3-Step Auto Flow")
+            self._apply_stage_guidance(snap)
+            self._sync_button_states()
             return
 
         serial = snap.get("serial") or "?"
@@ -1173,20 +1308,55 @@ class MainWindow(QMainWindow):
 
         live = snap.get("live") or {}
         st = live.get("stage", "clean")
+        auto_renew = live.get("auto_renewing", True)
         stage_labels = {
             "clean": "CLEAN  •  READY FOR STEP 1",
+            "base-only": "RECOVERY  •  BASE ONLY -> ADD GMAIL",
+            "gmail-only": "RECOVERY  •  GMAIL ONLY -> ADD BASE",
             STAGE_INITIAL: "STEP 1 DONE  •  READY FOR STEP 2",
             STAGE_ADD_ULTRA: "STEP 2 DONE  •  READY FOR STEP 3",
             "complete": "AI ULTRA ACTIVE",
             "other": "OTHER SUB ACTIVE",
         }
-        self.pill_stage.setText(stage_labels.get(st, st.upper()))
+        if st not in ("clean", "complete", "other") and not auto_renew:
+            self.pill_stage.setText("CANCELLED  •  RESUBSCRIBE IN PLAY")
+        else:
+            self.pill_stage.setText(stage_labels.get(st, st.upper()))
+
+        if st == "base-only":
+            self._step1_stage = STAGE_ADD_GMAIL
+            self.btn_s1.setText("Recover: Add Gmail")
+        elif st == "gmail-only":
+            self._step1_stage = STAGE_ADD_BASE
+            self.btn_s1.setText("Recover: Add Base")
+        else:
+            self._step1_stage = STAGE_INITIAL
+            self.btn_s1.setText("Step 1: Base + Gmail")
+
+        auto_labels = {
+            "clean": "Start 3-Step Auto Flow",
+            "base-only": "Recover & Finish AI Ultra",
+            "gmail-only": "Recover & Finish AI Ultra",
+            STAGE_INITIAL: "Resume: Step 2 -> Step 3",
+            STAGE_ADD_ULTRA: "Finish: Step 3 (Ultra Only)",
+            "complete": "AI Ultra Already Active",
+            "other": "Unsupported Subscription Active",
+        }
+        if st not in ("clean", "complete", "other") and not auto_renew:
+            self.btn_auto.setText("Resubscribe in Play First")
+        else:
+            self.btn_auto.setText(auto_labels.get(st, "Start 3-Step Auto Flow"))
+
+        self._apply_stage_guidance(snap)
+        self._sync_button_states()
 
         # Update 3-step pipeline pills
         states_order = [
             ("complete", (True, True, True), None),
             (STAGE_ADD_ULTRA, (True, True, False), 2),
             (STAGE_INITIAL, (True, False, False), 1),
+            ("base-only", (False, False, False), 0),
+            ("gmail-only", (False, False, False), 0),
             ("clean", (False, False, False), 0),
         ]
         done_flags = (False, False, False)

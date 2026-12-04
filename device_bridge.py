@@ -705,7 +705,27 @@ class FridaSession:
             self._purchase_cb_ev.clear()
             return cb
 
+    def query_purchases(self) -> tuple[bool, list[dict]]:
+        """Query live Play subscriptions directly for the active Google One account."""
+        try:
+            self.ensure_attached()
+            with self._lock:
+                self._events.setdefault("purchases", threading.Event()).clear()
+                self._payloads.pop("purchases", None)
+                self._payloads.pop("error", None)
+            self.script.post({"type": "command", "action": "query_purchases"})
+            res = self._wait_event("purchases", timeout=15.0)
+            if res.get("code") != 0:
+                return False, []
+            parsed = [library_row_to_purchase(raw) for raw in (res.get("rawRows") or ())]
+            return True, [p for p in parsed if p]
+        except Exception:
+            return False, []
+
     def read_purchases(self) -> list[dict]:
+        ok_live, live_rows = self.query_purchases()
+        if ok_live:
+            return live_rows
         remote = "/data/local/tmp/plan_a_lib_live.db"
         local = Path(tempfile.gettempdir()) / f"plan_a_lib_{os.getpid()}.db"
         self.adb.root_sh(f"cp /data/data/com.android.vending/databases/library.db {remote} 2>/dev/null; chmod 666 {remote}", timeout=10)

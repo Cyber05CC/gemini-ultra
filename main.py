@@ -42,6 +42,8 @@ from plan_a_core import (
     DEFAULT_ALIAS,
     DEFAULT_BASE_SKU,
     GMAIL_SKU,
+    STAGE_ADD_BASE,
+    STAGE_ADD_GMAIL,
     STAGE_ADD_ULTRA,
     STAGE_AUTO,
     STAGE_INITIAL,
@@ -215,6 +217,12 @@ def _print_stage_instructions(message: dict):
     if stage == STAGE_INITIAL:
         print(f"  {BOLD}{WHITE}STEP 1/3: {lbl} + Gmail Professional Add On{RESET}")
         print(f"  {YELLOW}Check on Play sheet:{RESET} Today's total & renewal price, then tap {GREEN}Subscribe{RESET}.")
+    elif stage == STAGE_ADD_GMAIL:
+        print(f"  {BOLD}{WHITE}RECOVERY (1B): Keep {lbl} + Attach Gmail Professional Add On{RESET}")
+        print(f"  {YELLOW}Check on Play sheet:{RESET} {lbl} kept + Gmail Add On added -> tap {GREEN}Subscribe{RESET}.")
+    elif stage == STAGE_ADD_BASE:
+        print(f"  {BOLD}{WHITE}RECOVERY (1B): Keep Gmail Add On + Attach {lbl}{RESET}")
+        print(f"  {YELLOW}Check on Play sheet:{RESET} Gmail Add On kept + {lbl} added -> tap {GREEN}Subscribe{RESET}.")
     elif stage == STAGE_ADD_ULTRA:
         print(f"  {BOLD}{WHITE}STEP 2/3: Keep {lbl} + Replace Gmail -> Google AI Ultra (30 TB){RESET}")
         print(f"  {YELLOW}Check on Play sheet:{RESET} Notice says {WHITE}\"removing Gmail Professional Add On\"{RESET}, today {GREEN}0.00{RESET} -> tap {GREEN}Subscribe{RESET}.")
@@ -236,10 +244,14 @@ def run_single_stage(sess: FridaSession, store: StateStore, stage: str, base_sku
     offers = sess._cached_offers or sess.query_offers(products_for_query(STAGE_INSPECT, base_sku))
     purchases_before = sess.read_purchases()
     sync_res = store.sync_from_live(purchases_before, offers, preferred_base=base_sku)
+    live = sync_res["live"]
     state = sync_res["state"]
-    active_base = base_sku or resolve_base_sku(state)
+    if live["stage"] in (STAGE_INITIAL, STAGE_ADD_ULTRA, "base-only", "complete"):
+        active_base = live["base_sku"]
+    else:
+        active_base = base_sku or resolve_base_sku(state)
 
-    validate_stage_state(stage, state, active_base)
+    validate_stage_state(stage, state, active_base, auto_renewing=live.get("auto_renewing", True))
     needed_prods = products_for_query(stage, active_base)
     offers = sess.query_offers(needed_prods)
     message = build_launch_message(stage, offers, state, active_base)
@@ -351,9 +363,13 @@ def run_auto_flow(sess: FridaSession, store: StateStore, base_sku: str):
     if live["stage"] == "other":
         warn(f"Account already has a non-Plan-A Google One subscription: {live['products']}")
         return
+    if live["stage"] != "clean" and not live.get("auto_renewing", True):
+        raise StateError(
+            "Subscription is cancelled (auto-renew OFF). Open Play Subscriptions, tap 'Resubscribe', then resume."
+        )
 
     plan = auto_stages_from(live["stage"])
-    active_base = live["base_sku"] if live["stage"] != "clean" else base_sku
+    active_base = live["base_sku"] if live["stage"] not in ("clean", "gmail-only") else base_sku
     info(f"Starting Fast Auto Flow from '{live['stage']}' -> stages {plan} (base={active_base})")
 
     for stg in plan:

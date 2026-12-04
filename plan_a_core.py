@@ -10,6 +10,8 @@ import re
 from pathlib import Path
 
 STAGE_INITIAL = "initial"
+STAGE_ADD_GMAIL = "add-gmail"
+STAGE_ADD_BASE = "add-base"
 STAGE_ADD_ULTRA = "add-ultra"
 STAGE_STRIP_BASE = "strip-base"
 STAGE_INSPECT = "inspect"
@@ -134,10 +136,12 @@ def library_row_to_purchase(raw: str) -> dict | None:
 
 def detect_live_stage(purchases: list[dict], preferred_base: str = "") -> dict:
     """
-    Inspect live Google Play library.db rows and determine the account's current Plan A stage.
+    Inspect live Google Play subscriptions and determine the account's current Plan A stage.
 
     Ground truth observed on live Billing 9.1.0 builds:
       - Clean: no active g1.* sub -> ready for 'initial'
+      - Base-only recovery: products = [base_sku] -> ready for 'add-gmail'
+      - Gmail-only recovery: products = [g1.workspace_addon] -> ready for 'add-base'
       - After Step 1: products = [base_sku, g1.workspace_addon] -> ready for 'add-ultra'
       - After Step 2: products = [base_sku, g1.ai.pro] (base at index 0!) -> ready for 'strip-base'
       - After Step 3: products = [g1.ai.pro] OR [g1.ai.pro, base_sku] (g1.ai.pro moved to index 0!) -> 'complete'
@@ -153,11 +157,13 @@ def detect_live_stage(purchases: list[dict], preferred_base: str = "") -> dict:
             "base_sku": preferred_base or DEFAULT_BASE_SKU,
             "purchase": None,
             "products": [],
+            "auto_renewing": True,
         }
 
     latest = max(active, key=lambda r: int(r.get("purchaseTime") or 0))
     prods = list(latest.get("products") or ())
     pset = set(prods)
+    auto_renewing = bool(latest.get("autoRenewing", True))
 
     if prods and prods[0] == ULTRA_SKU:
         other_base = next((p for p in prods[1:] if p in BASE_SKU_CHOICES), "")
@@ -167,6 +173,7 @@ def detect_live_stage(purchases: list[dict], preferred_base: str = "") -> dict:
             "base_sku": other_base or preferred_base or DEFAULT_BASE_SKU,
             "purchase": latest,
             "products": prods,
+            "auto_renewing": auto_renewing,
         }
 
     found_base = next((p for p in prods if p in BASE_SKU_CHOICES), "")
@@ -177,6 +184,7 @@ def detect_live_stage(purchases: list[dict], preferred_base: str = "") -> dict:
             "base_sku": found_base,
             "purchase": latest,
             "products": prods,
+            "auto_renewing": auto_renewing,
         }
     if found_base and ULTRA_SKU in pset:
         return {
@@ -185,6 +193,25 @@ def detect_live_stage(purchases: list[dict], preferred_base: str = "") -> dict:
             "base_sku": found_base,
             "purchase": latest,
             "products": prods,
+            "auto_renewing": auto_renewing,
+        }
+    if found_base and pset == {found_base}:
+        return {
+            "stage": "base-only",
+            "next_stage": STAGE_ADD_GMAIL,
+            "base_sku": found_base,
+            "purchase": latest,
+            "products": prods,
+            "auto_renewing": auto_renewing,
+        }
+    if pset == {GMAIL_SKU}:
+        return {
+            "stage": "gmail-only",
+            "next_stage": STAGE_ADD_BASE,
+            "base_sku": preferred_base or DEFAULT_BASE_SKU,
+            "purchase": latest,
+            "products": prods,
+            "auto_renewing": auto_renewing,
         }
 
     return {
@@ -193,6 +220,7 @@ def detect_live_stage(purchases: list[dict], preferred_base: str = "") -> dict:
         "base_sku": found_base or preferred_base or DEFAULT_BASE_SKU,
         "purchase": latest,
         "products": prods,
+        "auto_renewing": auto_renewing,
     }
 
 
@@ -306,9 +334,14 @@ class StateStore:
         if purchase:
             state["latest_token"] = purchase["purchaseToken"]
             state["products"] = list(purchase["products"])
+        else:
+            state["latest_token"] = ""
+            state["products"] = []
 
         stage_map = {
             "clean": "",
+            "base-only": "base-only",
+            "gmail-only": "gmail-only",
             STAGE_INITIAL: STAGE_INITIAL,
             STAGE_ADD_ULTRA: STAGE_ADD_ULTRA,
             "complete": STAGE_STRIP_BASE,
@@ -354,7 +387,7 @@ class StateStore:
 
 def products_for_query(stage: str, base_sku: str = "") -> list[str]:
     active_base = base_sku or DEFAULT_BASE_SKU
-    if stage == STAGE_INITIAL:
+    if stage in (STAGE_INITIAL, STAGE_ADD_GMAIL, STAGE_ADD_BASE):
         return [active_base, GMAIL_SKU]
     if stage == STAGE_ADD_ULTRA:
         return [active_base, ULTRA_SKU]
@@ -363,19 +396,32 @@ def products_for_query(stage: str, base_sku: str = "") -> list[str]:
     return list(dict.fromkeys(list(BASE_SKU_CHOICES) + [GMAIL_SKU, ULTRA_SKU]))
 
 
-def validate_stage_state(stage: str, state: dict, base_sku: str = ""):
+def validate_stage_state(stage: str, state: dict, base_sku: str = "", auto_renewing: bool = True):
     active_base = resolve_base_sku(state, base_sku)
-    prerequisites = {
-        STAGE_ADD_ULTRA: (STAGE_INITIAL, {active_base, GMAIL_SKU}),
-        STAGE_STRIP_BASE: (STAGE_ADD_ULTRA, {active_base, ULTRA_SKU}),
-    }
-    if stage not in prerequisites:
+    prods = set(state.get("products") or ())
+    if stage == STAGE_INITIAL:
+        if prods:
+            raise StateError(
+                f"Account already has an active subscription ({sorted(prods)}). Use 'Start 3-Step Auto Flow' to continue."
+            )
         return
-    prev_stage, expected_prods = prerequisites[stage]
-    if state.get("last_stage") != prev_stage or set(state.get("products") or ()) != expected_prods:
+    if not auto_renewing:
         raise StateError(
-            f"Account state ({state.get('last_stage') or 'clean'}: {state.get('products')}) "
-            f"does not match prerequisites for '{stage}' (expected {prev_stage}: {sorted(expected_prods)})."
+            "Subscription is cancelled (auto-renew OFF). Open Google Play Subscriptions, tap 'Resubscribe', then click Refresh."
+        )
+    expected_map = {
+        STAGE_ADD_GMAIL: {active_base},
+        STAGE_ADD_BASE: {GMAIL_SKU},
+        STAGE_ADD_ULTRA: {active_base, GMAIL_SKU},
+        STAGE_STRIP_BASE: {active_base, ULTRA_SKU},
+    }
+    if stage not in expected_map:
+        return
+    expected_prods = expected_map[stage]
+    if prods != expected_prods or not state.get("latest_token"):
+        raise StateError(
+            f"Account state ({state.get('last_stage') or 'clean'}: {sorted(prods)}) "
+            f"does not match prerequisites for '{stage}' (expected {sorted(expected_prods)})."
         )
 
 
@@ -384,17 +430,27 @@ def build_launch_message(stage: str, offers: list[dict], state: dict, base_sku: 
     saved_tokens = state.get("offer_tokens") or {}
     old_token = "" if stage == STAGE_INITIAL else (state.get("latest_token") or "")
     if stage != STAGE_INITIAL and not old_token:
-        raise StateError(f"Missing purchaseToken from previous stage; run prior step first.")
+        raise StateError("Missing purchaseToken from previous stage; run prior step first.")
 
     if stage == STAGE_INITIAL:
         items = [
             {"product": active_base, "offerToken": select_regular_offer(offers, active_base)["token"], "keep": False},
             {"product": GMAIL_SKU, "offerToken": select_regular_offer(offers, GMAIL_SKU)["token"], "keep": False},
         ]
+    elif stage == STAGE_ADD_GMAIL:
+        base_tok = saved_tokens.get(active_base) or select_regular_offer(offers, active_base)["token"]
+        items = [
+            {"product": active_base, "offerToken": base_tok, "keep": True},
+            {"product": GMAIL_SKU, "offerToken": select_regular_offer(offers, GMAIL_SKU)["token"], "keep": False},
+        ]
+    elif stage == STAGE_ADD_BASE:
+        gmail_tok = saved_tokens.get(GMAIL_SKU) or select_regular_offer(offers, GMAIL_SKU)["token"]
+        items = [
+            {"product": GMAIL_SKU, "offerToken": gmail_tok, "keep": True},
+            {"product": active_base, "offerToken": select_regular_offer(offers, active_base)["token"], "keep": False},
+        ]
     elif stage == STAGE_ADD_ULTRA:
-        base_tok = saved_tokens.get(active_base)
-        if not base_tok:
-            base_tok = select_regular_offer(offers, active_base)["token"]
+        base_tok = saved_tokens.get(active_base) or select_regular_offer(offers, active_base)["token"]
         items = [
             {"product": active_base, "offerToken": base_tok, "keep": True},
             {
@@ -406,9 +462,7 @@ def build_launch_message(stage: str, offers: list[dict], state: dict, base_sku: 
             },
         ]
     elif stage == STAGE_STRIP_BASE:
-        ultra_tok = saved_tokens.get(ULTRA_SKU)
-        if not ultra_tok:
-            ultra_tok = select_regular_offer(offers, ULTRA_SKU)["token"]
+        ultra_tok = saved_tokens.get(ULTRA_SKU) or select_regular_offer(offers, ULTRA_SKU)["token"]
         items = [{"product": ULTRA_SKU, "offerToken": ultra_tok, "keep": True}]
     else:
         raise ValueError(f"Unsupported stage: {stage}")
@@ -426,6 +480,10 @@ def build_launch_message(stage: str, offers: list[dict], state: dict, base_sku: 
 def auto_stages_from(current_stage: str) -> list[str]:
     if current_stage == "clean":
         return [STAGE_INITIAL, STAGE_ADD_ULTRA, STAGE_STRIP_BASE]
+    if current_stage == "base-only":
+        return [STAGE_ADD_GMAIL, STAGE_ADD_ULTRA, STAGE_STRIP_BASE]
+    if current_stage == "gmail-only":
+        return [STAGE_ADD_BASE, STAGE_ADD_ULTRA, STAGE_STRIP_BASE]
     if current_stage == STAGE_INITIAL:
         return [STAGE_ADD_ULTRA, STAGE_STRIP_BASE]
     if current_stage == STAGE_ADD_ULTRA:
@@ -467,6 +525,41 @@ function getActivity() {
     S({ev: "error", where: "getActivity", message: String(e)});
   }
   return fallback;
+}
+
+function queryPurchases() {
+  L(dexLoader);
+  var QPP = Java.use("com.android.billingclient.api.QueryPurchasesParams");
+  var Listener = Java.use("com.android.billingclient.api.PurchasesResponseListener");
+  var Purchase = Java.use("com.android.billingclient.api.Purchase");
+  var listener = Java.registerClass({
+    name: "pa.P" + Date.now(),
+    implements: [Listener],
+    methods: {
+      onQueryPurchasesResponse: function(result, purchaseList) {
+        try {
+          L(dexLoader);
+          var code = result.getResponseCode();
+          if (code !== 0) {
+            S({ev: "purchases", code: code, rawRows: [], message: String(result.getDebugMessage() || "")});
+            return;
+          }
+          var rawRows = [];
+          for (var i = 0; purchaseList && i < purchaseList.size(); i++) {
+            var p = Java.cast(purchaseList.get(i), Purchase);
+            rawRows.push(String(p.getOriginalJson()));
+          }
+          S({ev: "purchases", code: 0, rawRows: rawRows});
+        } catch (e) {
+          S({ev: "purchases", code: -1, rawRows: [], message: String(e)});
+        }
+      }
+    }
+  });
+  clientRef.queryPurchasesAsync(
+    QPP.newBuilder().setProductType("subs").build(),
+    listener.$new()
+  );
 }
 
 function queryProducts(products) {
@@ -613,6 +706,7 @@ function launch(message) {
 function handle(message) {
   try {
     if (message.action === "query") queryProducts(message.products || []);
+    else if (message.action === "query_purchases") queryPurchases();
     else if (message.action === "launch") launch(message);
     else if (message.action === "ping") S({ev: "pong", ready: billingReady});
   } catch (e) {

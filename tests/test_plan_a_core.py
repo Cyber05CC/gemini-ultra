@@ -116,6 +116,56 @@ class PlanACoreTests(unittest.TestCase):
         self.assertIn("UZS 10,680.00/P1M", summary[BASE30]["regular"])
         self.assertIn("eft-12m", summary[GMAIL]["trials"])
 
+    def test_base_only_and_gmail_only_recovery_flows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = core.StateStore(Path(tmp) / "darken.json")
+            # User bought 100GB base alone without Gmail Add On
+            res = store.sync_from_live([purchase([BASE100], "tok-base-only", 150)], self.offers)
+            self.assertEqual(res["live"]["stage"], "base-only")
+            self.assertEqual(res["live"]["base_sku"], BASE100)
+            self.assertEqual(
+                core.auto_stages_from("base-only"),
+                [core.STAGE_ADD_GMAIL, core.STAGE_ADD_ULTRA, core.STAGE_STRIP_BASE],
+            )
+            msg = core.build_launch_message(core.STAGE_ADD_GMAIL, self.offers, res["state"], BASE100)
+            self.assertEqual(msg["oldToken"], "tok-base-only")
+            self.assertEqual(msg["items"], [
+                {"product": BASE100, "offerToken": "tok-100", "keep": True},
+                {"product": GMAIL, "offerToken": "tok-gmail", "keep": False},
+            ])
+
+            # Gmail Add On alone without Base Plan
+            res_g = store.sync_from_live([purchase([GMAIL], "tok-gmail-only", 160)], self.offers, preferred_base=BASE30)
+            self.assertEqual(res_g["live"]["stage"], "gmail-only")
+            self.assertEqual(
+                core.auto_stages_from("gmail-only"),
+                [core.STAGE_ADD_BASE, core.STAGE_ADD_ULTRA, core.STAGE_STRIP_BASE],
+            )
+            msg_g = core.build_launch_message(core.STAGE_ADD_BASE, self.offers, res_g["state"], BASE30)
+            self.assertEqual(msg_g["items"], [
+                {"product": GMAIL, "offerToken": "tok-gmail", "keep": True},
+                {"product": BASE30, "offerToken": "tok-30", "keep": False},
+            ])
+
+    def test_cancelled_subscription_and_clean_reset_guards(self):
+        cancelled = purchase([BASE30, GMAIL], "tok-canc", 100)
+        cancelled["autoRenewing"] = False
+        live = core.detect_live_stage([cancelled])
+        self.assertEqual(live["stage"], core.STAGE_INITIAL)
+        self.assertFalse(live["auto_renewing"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = core.StateStore(Path(tmp) / "darken.json")
+            res = store.sync_from_live([cancelled], self.offers)
+            with self.assertRaises(core.StateError):
+                core.validate_stage_state(core.STAGE_ADD_ULTRA, res["state"], BASE30, auto_renewing=False)
+            # Switching to a clean account clears stale token/products
+            clean_res = store.sync_from_live([], self.offers)
+            self.assertEqual(clean_res["state"]["latest_token"], "")
+            self.assertEqual(clean_res["state"]["products"], [])
+        self.assertIn("queryPurchasesAsync", core.FRIDA_JS)
+        self.assertIn("QueryPurchasesParams", core.FRIDA_JS)
+
 
 if __name__ == "__main__":
     unittest.main()
