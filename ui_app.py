@@ -520,7 +520,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("GEMINI ULTRA  •  arslon.ai")
         self.setWindowIcon(make_app_icon())
         self.setMinimumSize(500, 560)
-        self.resize(1040, 720)
+        self.resize(1060, 760)
         self._layout_mode: str | None = None
 
         self.worker = BackendWorker(get_ui_states_dir())
@@ -621,13 +621,13 @@ class MainWindow(QMainWindow):
         self.left_panel.setObjectName("PanelContainer")
         left = QVBoxLayout(self.left_panel)
         left.setContentsMargins(0, 0, 0, 0)
-        left.setSpacing(12)
+        left.setSpacing(10)
 
         self.right_panel = QWidget()
         self.right_panel.setObjectName("PanelContainer")
         right = QVBoxLayout(self.right_panel)
         right.setContentsMargins(0, 0, 0, 0)
-        right.setSpacing(12)
+        right.setSpacing(10)
 
         # Card 1: Account + 3-Step Pipeline
         card_status = self._card()
@@ -1195,7 +1195,8 @@ class MainWindow(QMainWindow):
             if st == name:
                 done_flags, active_idx = flags, aidx
                 break
-        titles = (f"01  {base_label(base_sku)} + Gmail", "02  Add Ultra", "03  Ultra Only")
+        short_base = {"g1.30gb": "30GB", "g1.100gb": "100GB", "g1.200gb": "200GB"}.get(base_sku, "Base")
+        titles = (f"01  {short_base} + Gmail", "02  Add Ultra", "03  Ultra Only")
         for i, sp in enumerate(self.step_pills):
             if done_flags[i]:
                 sp.setObjectName("StepBoxDone")

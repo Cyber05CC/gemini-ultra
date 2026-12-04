@@ -268,19 +268,45 @@ class AdbClient:
                 self.run(["disconnect", dup], serial="", timeout=4)
         return [best[k] for k in order]
 
+    def _has_pending_devices(self) -> bool:
+        r = self.run(["devices"], serial="", timeout=6)
+        for ln in (r.stdout or "").splitlines()[1:]:
+            bits = ln.split()
+            if len(bits) >= 2 and bits[-1] in ("offline", "connecting", "authorizing"):
+                return True
+        return False
+
+    def _wait_online_devices(self, max_wait_s: float = 3.5) -> list[str]:
+        rows = self.devices()
+        if rows:
+            return rows
+        deadline = time.monotonic() + max_wait_s
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            rows = self.devices()
+            if rows:
+                return rows
+            if not self._has_pending_devices():
+                # Give one short beat after daemon start before giving up
+                time.sleep(0.25)
+                rows = self.devices()
+                if rows or not self._has_pending_devices():
+                    return rows
+        return self.devices()
+
     def pick(self) -> str:
         self.run(["start-server"], serial="", timeout=12)
-        rows = self.devices()
+        rows = self._wait_online_devices(3.0)
         if not rows:
             self._connect_open_emulators()
-            rows = self.devices()
+            rows = self._wait_online_devices(2.5)
         if not rows:
             info("Restarting ADB server and scanning emulator ports...")
             self.run(["kill-server"], serial="", timeout=8)
             time.sleep(0.6)
             self.run(["start-server"], serial="", timeout=12)
             self._connect_open_emulators()
-            rows = self.devices()
+            rows = self._wait_online_devices(4.0)
         rows = self._dedupe(rows)
         if not rows:
             raise StateError("No online ADB device detected. Start MuMu Player and enable ADB debugging.")
@@ -292,9 +318,19 @@ class AdbClient:
 
 
 def ensure_root(adb: AdbClient) -> bool:
-    if "uid=0" in adb.shell("id", timeout=6):
-        adb.direct_root = True
-        return True
+    last_out = ""
+    for attempt in range(4):
+        out = adb.shell("id", timeout=6)
+        last_out = out
+        if "uid=0" in out:
+            adb.direct_root = True
+            return True
+        low = out.lower()
+        if attempt < 3 and ("offline" in low or "not found" in low or "timed out" in low or not out):
+            adb.run(["wait-for-device"], timeout=5)
+            time.sleep(0.35)
+            continue
+        break
     r = adb.run(["root"], timeout=10)
     if r.returncode == 0 and "cannot run as root" not in ((r.stdout or "") + (r.stderr or "")).lower():
         time.sleep(0.8)
@@ -304,8 +340,12 @@ def ensure_root(adb: AdbClient) -> bool:
             adb.direct_root = True
             return True
     adb.direct_root = False
-    if "uid=0" in adb.root_sh("id", timeout=8):
+    su_out = adb.root_sh("id", timeout=8)
+    if "uid=0" in su_out:
         return True
+    low = (last_out + " " + su_out).lower()
+    if "offline" in low or "not found" in low or "timed out" in low:
+        raise StateError("ADB device went offline while checking root. Click Refresh to reconnect.")
     raise StateError("Device is not rooted. Open MuMu Settings -> Other -> Enable Root, then restart.")
 
 
@@ -430,12 +470,18 @@ class FridaSession:
         import frida
         self.frida_ver = frida.__version__
 
-        # Ensure Play Store & Google One are installed
-        pkgs = self.adb.shell("pm", "list", "packages", timeout=15)
-        if PKG_PLAY not in pkgs:
-            raise StateError("Google Play Store (com.android.vending) is not installed.")
-        if PKG_ONE not in pkgs:
-            raise StateError("Google One is not installed. Install it from Play Store first.")
+        # Ensure Play Store & Google One are installed (avoid dumping full package list)
+        for pkg, missing_msg in (
+            (PKG_PLAY, "Google Play Store (com.android.vending) is not installed."),
+            (PKG_ONE, "Google One is not installed. Install it from Play Store first."),
+        ):
+            r_pkg = self.adb.run(["shell", "pm", "path", pkg], timeout=12)
+            pkg_out = ((r_pkg.stdout or "") + (r_pkg.stderr or "")).strip()
+            if "package:" not in pkg_out:
+                low = pkg_out.lower()
+                if r_pkg.returncode == 124 or "offline" in low or "not found" in low or not pkg_out:
+                    raise StateError(f"ADB transport error while checking {pkg}: {pkg_out or 'no output'}")
+                raise StateError(missing_msg)
 
         # Clear http_proxy or Clash if active so Play checkout doesn't stall
         proxy = self.adb.shell("settings", "get", "global", "http_proxy", timeout=6)
