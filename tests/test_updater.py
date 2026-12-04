@@ -1,8 +1,27 @@
+import hashlib
+import io
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import updater
+
+
+class _FakeResponse:
+    def __init__(self, data: bytes):
+        self._bio = io.BytesIO(data)
+        self.headers = {"Content-Length": str(len(data))}
+
+    def read(self, n: int = -1) -> bytes:
+        return self._bio.read(n)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
 
 
 class UpdaterTests(unittest.TestCase):
@@ -41,6 +60,25 @@ class UpdaterTests(unittest.TestCase):
                 res = updater.check_and_apply_update(force=True)
                 self.assertFalse(res)
                 mock_fetch.assert_not_called()
+
+    def test_download_new_exe_rejects_bad_magic_and_bad_sha(self):
+        # 11 MB valid MZ payload vs corrupted SHA
+        valid_payload = b"MZ" + (b"\x00" * (11 * 1024 * 1024))
+        valid_sha = hashlib.sha256(valid_payload).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "Gemini.exe.new"
+            with patch("urllib.request.urlopen", return_value=_FakeResponse(valid_payload)):
+                self.assertTrue(updater._download_new_exe(dst, len(valid_payload), valid_sha))
+                self.assertTrue(dst.is_file())
+            dst.unlink()
+            with patch("urllib.request.urlopen", return_value=_FakeResponse(valid_payload)):
+                self.assertFalse(updater._download_new_exe(dst, len(valid_payload), "0" * 64))
+                self.assertFalse(dst.exists())
+            bad_magic = b"NO" + (b"\x00" * (11 * 1024 * 1024))
+            bad_sha = hashlib.sha256(bad_magic).hexdigest()
+            with patch("urllib.request.urlopen", return_value=_FakeResponse(bad_magic)):
+                self.assertFalse(updater._download_new_exe(dst, len(bad_magic), bad_sha))
+                self.assertFalse(dst.exists())
 
 
 if __name__ == "__main__":
