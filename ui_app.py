@@ -18,12 +18,14 @@ from PyQt6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMainWindow,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -40,6 +42,7 @@ from device_bridge import (
 )
 from plan_a_core import (
     BASE_SKU_CHOICES,
+    DEFAULT_ALIAS,
     DEFAULT_BASE_SKU,
     GMAIL_SKU,
     STAGE_ADD_ULTRA,
@@ -180,7 +183,7 @@ class BackendWorker(QObject):
         self.adb: AdbClient | None = None
         self.sess: FridaSession | None = None
         self.dev_info: dict = {}
-        self.alias: str = "acc1"
+        self.alias: str = DEFAULT_ALIAS
         self.base_sku: str = DEFAULT_BASE_SKU
         self.store: StateStore | None = None
         self.connected: bool = False
@@ -274,7 +277,7 @@ class BackendWorker(QObject):
                     else:
                         self.sig_snapshot.emit({"connected": False, "base_sku": self.base_sku, "alias": self.alias})
             elif action == "set_alias":
-                new_a = sanitize_alias(payload.get("alias") or "acc1")
+                new_a = sanitize_alias(payload.get("alias") or DEFAULT_ALIAS)
                 self.alias = new_a
                 self.store = StateStore(self.states_dir / f"{self.alias}.json")
                 self._log("ok", f"Switched account alias -> {self.alias}")
@@ -315,6 +318,13 @@ class BackendWorker(QObject):
         except (OfferSelectionError, StateError, RuntimeError, Exception) as exc:
             self._log("fail", str(exc))
             self.sig_watch.emit(False, "", "")
+            if not self.connected:
+                self.sig_snapshot.emit({
+                    "connected": False,
+                    "base_sku": self.base_sku,
+                    "alias": self.alias,
+                    "error": str(exc),
+                })
             self.sig_busy.emit(False, "Error")
             self.sig_toast.emit(False, str(exc))
 
@@ -355,7 +365,7 @@ class BackendWorker(QObject):
         self.dev_info = get_device_info(self.adb)
         accts = self.dev_info.get("accounts") or []
         self._log("ok", f"Google Account: {', '.join(accts) if accts else 'None detected'}")
-        if self.alias == "acc1" and accts:
+        if self.alias == DEFAULT_ALIAS and accts:
             self.alias = sanitize_alias(accts[0])
         self.store = StateStore(self.states_dir / f"{self.alias}.json")
 
@@ -509,8 +519,9 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle("GEMINI ULTRA  •  arslon.ai")
         self.setWindowIcon(make_app_icon())
-        self.setMinimumSize(940, 660)
-        self.resize(1020, 710)
+        self.setMinimumSize(500, 560)
+        self.resize(1040, 720)
+        self._layout_mode: str | None = None
 
         self.worker = BackendWorker(get_ui_states_dir())
         self.worker.sig_log.connect(self._on_log)
@@ -541,17 +552,17 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(root)
 
         outer = QVBoxLayout(root)
-        outer.setContentsMargins(20, 18, 20, 14)
-        outer.setSpacing(14)
+        outer.setContentsMargins(18, 16, 18, 12)
+        outer.setSpacing(12)
 
         # ── Header ───────────────────────────────────────────────────────────
         hdr = QHBoxLayout()
-        hdr.setSpacing(12)
+        hdr.setSpacing(10)
 
         badge = QLabel("G1")
         badge.setObjectName("LogoBadge")
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge.setFixedSize(38, 38)
+        badge.setFixedSize(36, 36)
         badge.setFont(self._font(13, QFont.Weight.Bold))
         hdr.addWidget(badge)
 
@@ -593,13 +604,29 @@ class MainWindow(QMainWindow):
 
         outer.addLayout(hdr)
 
-        # ── Body: 2 Columns ──────────────────────────────────────────────────
-        body = QHBoxLayout()
-        body.setSpacing(14)
+        # ── Responsive Scrollable Body (2 cols wide / 1 col narrow) ─────────
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setObjectName("BodyScroll")
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
-        left = QVBoxLayout()
+        body_host = QWidget()
+        body_host.setObjectName("BodyContainer")
+        self.body_grid = QGridLayout(body_host)
+        self.body_grid.setContentsMargins(0, 0, 2, 0)
+        self.body_grid.setSpacing(12)
+
+        self.left_panel = QWidget()
+        self.left_panel.setObjectName("PanelContainer")
+        left = QVBoxLayout(self.left_panel)
+        left.setContentsMargins(0, 0, 0, 0)
         left.setSpacing(12)
-        right = QVBoxLayout()
+
+        self.right_panel = QWidget()
+        self.right_panel.setObjectName("PanelContainer")
+        right = QVBoxLayout(self.right_panel)
+        right.setContentsMargins(0, 0, 0, 0)
         right.setSpacing(12)
 
         # Card 1: Account + 3-Step Pipeline
@@ -625,11 +652,13 @@ class MainWindow(QMainWindow):
         self.lbl_acct = QLabel("Account: Waiting for device...")
         self.lbl_acct.setObjectName("MainText")
         self.lbl_acct.setFont(self._font(11, QFont.Weight.DemiBold))
+        self.lbl_acct.setWordWrap(True)
         cs_lay.addWidget(self.lbl_acct)
 
         self.lbl_device = QLabel("Device: —")
         self.lbl_device.setObjectName("MutedText")
         self.lbl_device.setFont(self._font(9))
+        self.lbl_device.setWordWrap(True)
         cs_lay.addWidget(self.lbl_device)
 
         alias_row = QHBoxLayout()
@@ -637,11 +666,12 @@ class MainWindow(QMainWindow):
         lbl_al = QLabel("State Alias:")
         lbl_al.setObjectName("MutedText")
         lbl_al.setFont(self._font(9, QFont.Weight.Medium))
-        self.inp_alias = QLineEdit("acc1")
+        self.inp_alias = QLineEdit(DEFAULT_ALIAS)
         self.inp_alias.setObjectName("InputField")
         self.inp_alias.setFont(self._font(9, QFont.Weight.Medium))
         self.inp_alias.setFixedHeight(30)
-        self.inp_alias.setMaximumWidth(180)
+        self.inp_alias.setMinimumWidth(110)
+        self.inp_alias.setMaximumWidth(200)
         self.btn_alias = QPushButton("Apply Alias")
         self.btn_alias.setObjectName("GhostBtn")
         self.btn_alias.setFont(self._font(9, QFont.Weight.Medium))
@@ -649,22 +679,25 @@ class MainWindow(QMainWindow):
         self.btn_alias.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_alias.clicked.connect(lambda: self.worker.enqueue("set_alias", {"alias": self.inp_alias.text()}))
         alias_row.addWidget(lbl_al)
-        alias_row.addWidget(self.inp_alias)
+        alias_row.addWidget(self.inp_alias, 1)
         alias_row.addWidget(self.btn_alias)
         alias_row.addStretch()
         cs_lay.addLayout(alias_row)
+        cs_lay.addSpacing(4)
 
         # 3-Step Visual Pipeline
         pipe = QHBoxLayout()
         pipe.setSpacing(8)
         self.step_pills: list[QLabel] = []
-        for idx, text in enumerate(("01  Base + Gmail", "02  Switch to Ultra", "03  Ultra Only"), 1):
+        for idx, text in enumerate(("01  Base + Gmail", "02  Add Ultra", "03  Ultra Only"), 1):
             sp = QLabel(text)
             sp.setObjectName("StepBoxIdle")
             sp.setAlignment(Qt.AlignmentFlag.AlignCenter)
             sp.setFont(self._font(9, QFont.Weight.DemiBold))
             sp.setFixedHeight(32)
-            pipe.addWidget(sp)
+            sp.setMinimumWidth(0)
+            sp.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            pipe.addWidget(sp, 1)
             self.step_pills.append(sp)
         cs_lay.addLayout(pipe)
         left.addWidget(card_status)
@@ -682,14 +715,16 @@ class MainWindow(QMainWindow):
         seg_row = QHBoxLayout()
         seg_row.setSpacing(8)
         self.base_buttons: dict[str, QPushButton] = {}
-        for sku, title in (("g1.30gb", "30GB Lite"), ("g1.100gb", "100GB Plus"), ("g1.200gb", "200GB")):
+        for sku, title in (("g1.30gb", "30GB"), ("g1.100gb", "100GB"), ("g1.200gb", "200GB")):
             b = QPushButton(f"{title}  ({sku})")
             b.setObjectName("SegActive" if sku == DEFAULT_BASE_SKU else "SegIdle")
             b.setFont(self._font(9, QFont.Weight.DemiBold))
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setFixedHeight(34)
+            b.setMinimumWidth(0)
+            b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             b.clicked.connect(lambda _chk=False, s=sku: self.worker.enqueue("set_base", {"base_sku": s}))
-            seg_row.addWidget(b)
+            seg_row.addWidget(b, 1)
             self.base_buttons[sku] = b
         cb_lay.addLayout(seg_row)
         left.addWidget(card_base)
@@ -773,9 +808,11 @@ class MainWindow(QMainWindow):
             btn.setObjectName("GhostBtn")
             btn.setFont(self._font(9, QFont.Weight.DemiBold))
             btn.setFixedHeight(34)
+            btn.setMinimumWidth(0)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _c=False, s=stg: self.worker.enqueue("run_stage", {"stage": s}))
-            steps_row.addWidget(btn)
+            steps_row.addWidget(btn, 1)
         ca_lay.addLayout(steps_row)
 
         util_row = QHBoxLayout()
@@ -840,16 +877,18 @@ class MainWindow(QMainWindow):
         self.log_box.setObjectName("LogBox")
         self.log_box.setReadOnly(True)
         self.log_box.setFont(self._font(9))
+        self.log_box.setMinimumHeight(210)
         self.log_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         cl_lay.addWidget(self.log_box)
         right.addWidget(card_log, 1)
 
-        body.addLayout(left, 60)
-        body.addLayout(right, 40)
-        outer.addLayout(body, 1)
+        self.scroll_area.setWidget(body_host)
+        outer.addWidget(self.scroll_area, 1)
+        self._update_responsive_layout(self.width())
 
         # ── Footer ───────────────────────────────────────────────────────────
         ftr = QHBoxLayout()
+        ftr.setSpacing(10)
         lbl_auth = QLabel("Author: arslon.ai")
         lbl_auth.setObjectName("MutedText")
         lbl_auth.setFont(self._font(9, QFont.Weight.DemiBold))
@@ -864,13 +903,42 @@ class MainWindow(QMainWindow):
         self.lbl_footer_status = QLabel(f"{ver}  •  Initializing...")
         self.lbl_footer_status.setObjectName("MutedText")
         self.lbl_footer_status.setFont(self._font(9))
+        self.lbl_footer_status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_footer_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
         ftr.addWidget(lbl_auth)
-        ftr.addSpacing(14)
         ftr.addWidget(btn_tg)
-        ftr.addStretch()
-        ftr.addWidget(self.lbl_footer_status)
+        ftr.addWidget(self.lbl_footer_status, 1)
         outer.addLayout(ftr)
+
+    def _update_responsive_layout(self, width: int):
+        self.lbl_sub.setVisible(width >= 680)
+        mode = "wide" if width >= 880 else "narrow"
+        if mode == self._layout_mode:
+            return
+        self._layout_mode = mode
+        self.body_grid.removeWidget(self.left_panel)
+        self.body_grid.removeWidget(self.right_panel)
+        if mode == "wide":
+            self.body_grid.addWidget(self.left_panel, 0, 0, Qt.AlignmentFlag.AlignTop)
+            self.body_grid.addWidget(self.right_panel, 0, 1)
+            self.body_grid.setColumnStretch(0, 58)
+            self.body_grid.setColumnStretch(1, 42)
+            self.body_grid.setRowStretch(0, 1)
+            self.body_grid.setRowStretch(1, 0)
+            self.log_box.setMinimumHeight(280)
+        else:
+            self.body_grid.addWidget(self.left_panel, 0, 0, Qt.AlignmentFlag.AlignTop)
+            self.body_grid.addWidget(self.right_panel, 1, 0)
+            self.body_grid.setColumnStretch(0, 1)
+            self.body_grid.setColumnStretch(1, 0)
+            self.body_grid.setRowStretch(0, 0)
+            self.body_grid.setRowStretch(1, 1)
+            self.log_box.setMinimumHeight(210)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_responsive_layout(event.size().width())
 
     def _toggle_theme(self):
         self._apply_theme("light" if self.theme_name == "dark" else "dark")
@@ -978,7 +1046,7 @@ class MainWindow(QMainWindow):
                 color: {t['text']};
                 border: 1px solid {t['border']};
                 border-radius: 8px;
-                padding: 0px 12px;
+                padding: 0px 8px;
             }}
             QPushButton#GhostBtn:hover {{
                 background-color: {t['btn_hover']};
@@ -1016,6 +1084,23 @@ class MainWindow(QMainWindow):
                 border: 1px solid {t['border']};
                 border-radius: 8px;
                 padding: 8px;
+            }}
+            QScrollArea#BodyScroll, QWidget#BodyContainer, QWidget#PanelContainer {{
+                background: transparent;
+                border: none;
+            }}
+            QScrollBar:vertical {{
+                background: transparent;
+                width: 6px;
+                margin: 2px 0px;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {t['border_strong']};
+                border-radius: 3px;
+                min-height: 24px;
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+                height: 0px;
             }}
         """)
 
@@ -1070,6 +1155,9 @@ class MainWindow(QMainWindow):
 
         if not snap.get("connected"):
             self.pill_conn.setText("DISCONNECTED")
+            self.pill_stage.setText("OFFLINE")
+            self.lbl_acct.setText("Emulator offline — start MuMu & click Refresh")
+            self.lbl_device.setText("Device: Not connected")
             return
 
         serial = snap.get("serial") or "?"
@@ -1107,7 +1195,7 @@ class MainWindow(QMainWindow):
             if st == name:
                 done_flags, active_idx = flags, aidx
                 break
-        titles = (f"01  {base_label(base_sku)} + Gmail", "02  Keep Base + Ultra", "03  Ultra Only")
+        titles = (f"01  {base_label(base_sku)} + Gmail", "02  Add Ultra", "03  Ultra Only")
         for i, sp in enumerate(self.step_pills):
             if done_flags[i]:
                 sp.setObjectName("StepBoxDone")

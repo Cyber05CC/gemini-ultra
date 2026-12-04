@@ -39,6 +39,7 @@ from device_bridge import (
 )
 from plan_a_core import (
     BASE_SKU_CHOICES,
+    DEFAULT_ALIAS,
     DEFAULT_BASE_SKU,
     GMAIL_SKU,
     STAGE_ADD_ULTRA,
@@ -419,7 +420,7 @@ def _run_app():
     ok(f"Google Account: {', '.join(accts) if accts else 'None detected'}")
 
     states_dir = get_states_dir()
-    alias = sanitize_alias(args.alias or (accts[0] if accts else "acc1"))
+    alias = sanitize_alias(args.alias or (accts[0] if accts else DEFAULT_ALIAS))
     store = StateStore(states_dir / f"{alias}.json")
 
     sess = FridaSession(adb)

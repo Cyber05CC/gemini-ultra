@@ -110,7 +110,8 @@ class PlanACoreTests(unittest.TestCase):
 
     def test_sanitize_alias_and_summarize_offers(self):
         self.assertEqual(core.sanitize_alias("darkenae2005@gmail.com"), "darkenae2005")
-        self.assertEqual(core.sanitize_alias("   "), "acc1")
+        self.assertEqual(core.sanitize_alias("   "), "darken")
+        self.assertEqual(core.DEFAULT_ALIAS, "darken")
         summary = core.summarize_offers(self.offers)
         self.assertIn("UZS 10,680.00/P1M", summary[BASE30]["regular"])
         self.assertIn("eft-12m", summary[GMAIL]["trials"])

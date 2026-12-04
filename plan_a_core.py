@@ -17,6 +17,7 @@ STAGE_AUTO = "auto"
 
 BASE_SKU_CHOICES = ("g1.30gb", "g1.100gb", "g1.200gb")
 DEFAULT_BASE_SKU = "g1.30gb"
+DEFAULT_ALIAS = "darken"
 GMAIL_SKU = "g1.workspace_addon"
 ULTRA_SKU = "g1.ai.pro"
 WITHOUT_PRORATION = 3
@@ -52,7 +53,7 @@ def base_label(base_sku: str) -> str:
     return BASE_LABELS.get(base_sku, base_sku)
 
 
-def sanitize_alias(raw: str, default: str = "acc1") -> str:
+def sanitize_alias(raw: str, default: str = DEFAULT_ALIAS) -> str:
     """Turn an email or user string into a filesystem-safe account alias."""
     s = (raw or "").strip()
     if "@" in s:
