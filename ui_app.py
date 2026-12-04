@@ -502,7 +502,14 @@ class BackendWorker(QObject):
                         break
                     raise UserAborted(f"Play checkout closed/cancelled during '{stage}'.")
                 else:
-                    self._log("warn", f"Play Billing callback code={code} ({cb.get('message', '')})")
+                    cb_msg = cb.get("message", "") or ""
+                    self._log("warn", f"Play Billing callback code={code} ({cb_msg})")
+                    if code == 5 or "not eligible" in cb_msg.lower():
+                        self._log(
+                            "warn",
+                            "Google Play rejected plan change on this account. Wait 15-30m after Step 1, check Upgrade -> AI Ultra in Google One (region/VPN/age/Family group), or cancel in Open Play Subscriptions.",
+                        )
+                        raise StateError(f"Play rejected plan change (code={code}): {cb_msg or 'Not eligible'}")
 
             now = time.monotonic()
             if self._force_check.is_set() or (now - last_poll >= 1.3):

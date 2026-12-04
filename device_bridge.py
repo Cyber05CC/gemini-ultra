@@ -609,23 +609,14 @@ class FridaSession:
         import frida
         self.detach_script()
 
-        # Ensure Play Store is awake before Google One binds InAppBillingService
+        # Ensure Play Store is awake without ever force-stopping it (force-stop mid-fork can wedge zygote64 on MuMu)
         if not (self.adb.shell("pidof", PKG_PLAY, timeout=5) or "").strip():
-            self.adb.shell("monkey", "-p", PKG_PLAY, "-c", "android.intent.category.LAUNCHER", "1", timeout=8)
-            for _ in range(16):
+            self.adb.shell("monkey", "-p", PKG_PLAY, "-c", "android.intent.category.LAUNCHER", "1", timeout=10)
+            for _ in range(24):
                 time.sleep(0.25)
                 if (self.adb.shell("pidof", PKG_PLAY, timeout=4) or "").strip():
                     time.sleep(0.8)
                     break
-            else:
-                self.adb.shell("am", "force-stop", PKG_PLAY, timeout=6)
-                time.sleep(0.3)
-                self.adb.shell("am", "start", "-n", f"{PKG_PLAY}/.AssetBrowserActivity", timeout=8)
-                for _ in range(16):
-                    time.sleep(0.25)
-                    if (self.adb.shell("pidof", PKG_PLAY, timeout=4) or "").strip():
-                        time.sleep(0.8)
-                        break
 
         self.adb.shell("input", "keyevent", "224", timeout=5)
         self.adb.shell("wm", "dismiss-keyguard", timeout=5)
@@ -740,19 +731,35 @@ class FridaSession:
         except Exception:
             return False
 
+    def _bring_g1_front(self):
+        self.adb.shell("input", "keyevent", "224", timeout=5)
+        self.adb.shell("wm", "dismiss-keyguard", timeout=5)
+        self.adb.shell("am", "start", "-n", f"{PKG_ONE}/{PKG_ONE}.LauncherActivity", timeout=8)
+        time.sleep(0.8)
+
     def launch(self, message: dict) -> dict:
-        self.ensure_attached()
-        with self._lock:
-            self._events.setdefault("launched", threading.Event()).clear()
-            self._payloads.pop("launched", None)
-            self._payloads.pop("error", None)
-            self._last_purchase_cb = None
-            self._purchase_cb_ev.clear()
-        self.script.post({"type": "command", **message})
-        res = self._wait_event("launched", timeout=30.0)
-        if res.get("code") != 0:
-            raise StateError(f"launchBillingFlow failed (code={res.get('code')}): {res.get('message', '')}")
-        return res
+        for attempt in range(2):
+            self.ensure_attached()
+            self._bring_g1_front()
+            with self._lock:
+                self._events.setdefault("launched", threading.Event()).clear()
+                self._payloads.pop("launched", None)
+                self._payloads.pop("error", None)
+                self._last_purchase_cb = None
+                self._purchase_cb_ev.clear()
+            self.script.post({"type": "command", **message})
+            try:
+                res = self._wait_event("launched", timeout=30.0)
+                if res.get("code") != 0:
+                    raise StateError(f"launchBillingFlow failed (code={res.get('code')}): {res.get('message', '')}")
+                return res
+            except StateError as exc:
+                if attempt == 0 and "No active Activity found" in str(exc):
+                    info("Google One Activity was backgrounded; bringing to front and retrying...")
+                    self.attach(restart_g1=True)
+                    continue
+                raise
+        raise StateError("Failed to launch Play checkout flow.")
 
     def poll_purchase_cb(self) -> dict | None:
         with self._lock:
