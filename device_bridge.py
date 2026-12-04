@@ -673,15 +673,39 @@ class FridaSession:
             self.attach(restart_g1=True)
 
     def query_offers(self, products: list[str]) -> list[dict]:
-        self.ensure_attached()
-        with self._lock:
-            self._events.setdefault("offers", threading.Event()).clear()
-            self._payloads.pop("offers", None)
-            self._payloads.pop("error", None)
-        self.script.post({"type": "command", "action": "query", "products": list(products)})
-        rows = list(self._wait_event("offers", timeout=35.0).get("rows") or [])
-        self._cached_offers = rows
-        return rows
+        for attempt in range(2):
+            self.ensure_attached()
+            with self._lock:
+                self._events.setdefault("offers", threading.Event()).clear()
+                self._payloads.pop("offers", None)
+                self._payloads.pop("error", None)
+            self.script.post({"type": "command", "action": "query", "products": list(products)})
+            try:
+                rows = list(self._wait_event("offers", timeout=25.0).get("rows") or [])
+                self._cached_offers = rows
+                return rows
+            except StateError:
+                if attempt == 0:
+                    warn("Offer query interrupted; re-attaching Google One...")
+                    self.attach(restart_g1=True)
+                    continue
+                raise
+        return []
+
+    def acknowledge_purchase(self, token: str) -> bool:
+        """Best-effort Billing 9.1.0 acknowledgePurchase so Step 1 settles before Step 2 replacement."""
+        if not token:
+            return False
+        try:
+            self.ensure_attached()
+            with self._lock:
+                self._events.setdefault("acknowledged", threading.Event()).clear()
+                self._payloads.pop("acknowledged", None)
+            self.script.post({"type": "command", "action": "acknowledge", "token": token})
+            res = self._wait_event("acknowledged", timeout=6.0)
+            return res.get("code") == 0
+        except Exception:
+            return False
 
     def launch(self, message: dict) -> dict:
         self.ensure_attached()
@@ -714,9 +738,11 @@ class FridaSession:
                 self._payloads.pop("purchases", None)
                 self._payloads.pop("error", None)
             self.script.post({"type": "command", "action": "query_purchases"})
-            res = self._wait_event("purchases", timeout=15.0)
+            res = self._wait_event("purchases", timeout=6.0)
             if res.get("code") != 0:
                 return False, []
+            for tok in res.get("unackTokens") or ():
+                self.acknowledge_purchase(tok)
             parsed = [library_row_to_purchase(raw) for raw in (res.get("rawRows") or ())]
             return True, [p for p in parsed if p]
         except Exception:

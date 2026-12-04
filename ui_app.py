@@ -408,7 +408,11 @@ class BackendWorker(QObject):
 
         self.sig_busy.emit(True, "Querying live Play offers & subscriptions...")
         self.connected = True
-        sync_res = self._refresh_sync(requery_offers=True)
+        try:
+            sync_res = self._refresh_sync(requery_offers=True)
+        except Exception:
+            self.connected = False
+            raise
         if sync_res and sync_res["live"]["stage"] != "clean":
             self.base_sku = sync_res["live"]["base_sku"]
         self.sig_busy.emit(False, "Connected")
@@ -444,6 +448,9 @@ class BackendWorker(QObject):
 
         self._cancel_watch.clear()
         self._force_check.clear()
+
+        if message["oldToken"]:
+            self.sess.acknowledge_purchase(message["oldToken"])
 
         self._log("info", f"Launching Play checkout for '{stage}' ({active_base})...")
         try:
@@ -515,6 +522,9 @@ class BackendWorker(QObject):
         if not purchase:
             raise StateError(f"Order for stage '{stage}' was not confirmed.")
 
+        if stage in (STAGE_INITIAL, STAGE_ADD_GMAIL, STAGE_ADD_BASE):
+            self.sess.acknowledge_purchase(purchase.get("purchaseToken") or "")
+
         offer_tokens = {row["product"]: row["offerToken"] for row in message["items"]}
         saved = self.store.record(purchase, offer_tokens, stage, base_sku=active_base)
         self._log("ok", f"Stage '{stage}' complete! Products: {saved['products']} (order: {purchase.get('orderId', '?')})")
@@ -546,7 +556,8 @@ class BackendWorker(QObject):
         for stg in stages:
             self._do_run_stage(stg)
             if stg != STAGE_STRIP_BASE:
-                time.sleep(0.6)
+                self._log("info", "Settling Play subscription for 2s before next step...")
+                time.sleep(2.0)
         self._log("ok", "All 3 stages finished! Verify AI Ultra (30 TB) in Google One & cancel auto-renew in Play.")
         self.sig_toast.emit(True, "Google AI Ultra 3-Step Flow Complete!")
 

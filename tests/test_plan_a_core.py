@@ -165,6 +165,8 @@ class PlanACoreTests(unittest.TestCase):
             self.assertEqual(clean_res["state"]["products"], [])
         self.assertIn("queryPurchasesAsync", core.FRIDA_JS)
         self.assertIn("QueryPurchasesParams", core.FRIDA_JS)
+        self.assertIn("acknowledgePurchase", core.FRIDA_JS)
+        self.assertIn("AcknowledgePurchaseParams", core.FRIDA_JS)
 
 
 if __name__ == "__main__":

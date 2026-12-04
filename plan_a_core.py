@@ -495,8 +495,10 @@ FRIDA_JS = r'''// Plan A: Billing 9.1.0 Item-level replacement (manual Play chec
 var dexLoader = null, ctxRef = null, clientRef = null;
 var pdMap = {}, replacementParamsClass = null, billingReady = false, pending = [];
 var KEEP_EXISTING = 6;
+var seqId = 1;
 var MODULE_PATH = "/data/local/tmp/module_910.apk";
 
+function uniq(prefix) { return "pa." + prefix + Date.now() + "_" + (seqId++); }
 function L(v) { Java.classFactory.loader = v; }
 function S(v) { send(v); }
 
@@ -527,13 +529,35 @@ function getActivity() {
   return fallback;
 }
 
+function acknowledgeToken(token) {
+  L(dexLoader);
+  if (!token) { S({ev: "acknowledged", code: 0, message: "empty"}); return; }
+  var APP = Java.use("com.android.billingclient.api.AcknowledgePurchaseParams");
+  var Listener = Java.use("com.android.billingclient.api.AcknowledgePurchaseResponseListener");
+  var listener = Java.registerClass({
+    name: uniq("A"),
+    implements: [Listener],
+    methods: {
+      onAcknowledgePurchaseResponse: function(result) {
+        try {
+          S({ev: "acknowledged", code: result.getResponseCode(), message: String(result.getDebugMessage() || "")});
+        } catch (e) {
+          S({ev: "acknowledged", code: -1, message: String(e)});
+        }
+      }
+    }
+  });
+  var params = APP.newBuilder().setPurchaseToken(String(token)).build();
+  clientRef.acknowledgePurchase(params, listener.$new());
+}
+
 function queryPurchases() {
   L(dexLoader);
   var QPP = Java.use("com.android.billingclient.api.QueryPurchasesParams");
   var Listener = Java.use("com.android.billingclient.api.PurchasesResponseListener");
   var Purchase = Java.use("com.android.billingclient.api.Purchase");
   var listener = Java.registerClass({
-    name: "pa.P" + Date.now(),
+    name: uniq("P"),
     implements: [Listener],
     methods: {
       onQueryPurchasesResponse: function(result, purchaseList) {
@@ -541,17 +565,21 @@ function queryPurchases() {
           L(dexLoader);
           var code = result.getResponseCode();
           if (code !== 0) {
-            S({ev: "purchases", code: code, rawRows: [], message: String(result.getDebugMessage() || "")});
+            S({ev: "purchases", code: code, rawRows: [], unackTokens: [], message: String(result.getDebugMessage() || "")});
             return;
           }
           var rawRows = [];
+          var unackTokens = [];
           for (var i = 0; purchaseList && i < purchaseList.size(); i++) {
             var p = Java.cast(purchaseList.get(i), Purchase);
             rawRows.push(String(p.getOriginalJson()));
+            try {
+              if (!p.isAcknowledged()) unackTokens.push(String(p.getPurchaseToken()));
+            } catch (_ack) {}
           }
-          S({ev: "purchases", code: 0, rawRows: rawRows});
+          S({ev: "purchases", code: 0, rawRows: rawRows, unackTokens: unackTokens});
         } catch (e) {
-          S({ev: "purchases", code: -1, rawRows: [], message: String(e)});
+          S({ev: "purchases", code: -1, rawRows: [], unackTokens: [], message: String(e)});
         }
       }
     }
@@ -568,7 +596,7 @@ function queryProducts(products) {
   var Params = Java.use("com.android.billingclient.api.QueryProductDetailsParams");
   var Listener = Java.use("com.android.billingclient.api.ProductDetailsResponseListener");
   var callback = Java.registerClass({
-    name: "pa.Q" + Date.now(),
+    name: uniq("Q"),
     implements: [Listener],
     methods: {
       onProductDetailsResponse: function(result, detailsOrResult, maybeList) {
@@ -670,7 +698,7 @@ function launch(message) {
   var Runnable = Java.use("java.lang.Runnable");
   var tries = 0;
   var runner = Java.registerClass({
-    name: "pa.R" + Date.now(),
+    name: uniq("R"),
     implements: [Runnable],
     methods: {
       run: function() {
@@ -704,14 +732,17 @@ function launch(message) {
 }
 
 function handle(message) {
-  try {
-    if (message.action === "query") queryProducts(message.products || []);
-    else if (message.action === "query_purchases") queryPurchases();
-    else if (message.action === "launch") launch(message);
-    else if (message.action === "ping") S({ev: "pong", ready: billingReady});
-  } catch (e) {
-    S({ev: "error", where: String(message.action || "command"), message: String(e)});
-  }
+  Java.perform(function() {
+    try {
+      if (message.action === "query") queryProducts(message.products || []);
+      else if (message.action === "query_purchases") queryPurchases();
+      else if (message.action === "acknowledge") acknowledgeToken(message.token);
+      else if (message.action === "launch") launch(message);
+      else if (message.action === "ping") S({ev: "pong", ready: billingReady});
+    } catch (e) {
+      S({ev: "error", where: String(message.action || "command"), message: String(e)});
+    }
+  });
 }
 
 function commandHandler(message) {
@@ -732,7 +763,7 @@ function boot() {
       var BillingClient = Java.use("com.android.billingclient.api.BillingClient");
       var PurchaseListener = Java.use("com.android.billingclient.api.PurchasesUpdatedListener");
       var listener = Java.registerClass({
-        name: "pa.L" + Date.now(),
+        name: uniq("L"),
         implements: [PurchaseListener],
         methods: {
           onPurchasesUpdated: function(result, _purchases) {
@@ -759,7 +790,7 @@ function boot() {
       }
       var StateListener = Java.use("com.android.billingclient.api.BillingClientStateListener");
       var stateListener = Java.registerClass({
-        name: "pa.S" + Date.now(),
+        name: uniq("S"),
         implements: [StateListener],
         methods: {
           onBillingSetupFinished: function(result) {
